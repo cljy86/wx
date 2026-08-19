@@ -21,11 +21,34 @@ app.get('/', (req, res) => {
 // 上传默认封面图（自动生成一张纯色图上传）
 app.get('/api/init-thumb', async (req, res) => {
   try {
-    // 下载一张900x383的灰色占位图
-    const imgRes = await axios.get('https://via.placeholder.com/900x383/f0f0f0/999999?text=Article', {
-      responseType: 'arraybuffer'
-    });
-    const jpegBuffer = Buffer.from(imgRes.data);
+    // 生成一张900x383的灰色BMP图片（最小体积）
+    // BMP格式简单，不需要外部依赖
+    const width = 900, height = 383;
+    const rowSize = Math.ceil((width * 3) / 4) * 4;
+    const pixelDataSize = rowSize * height;
+    const fileSize = 54 + pixelDataSize;
+    const buffer = Buffer.alloc(fileSize);
+    // BMP文件头
+    buffer.write('BM', 0);
+    buffer.writeUInt32LE(fileSize, 2);
+    buffer.writeUInt32LE(54, 10);
+    // DIB头
+    buffer.writeUInt32LE(40, 14);
+    buffer.writeInt32LE(width, 18);
+    buffer.writeInt32LE(height, 22);
+    buffer.writeUInt16LE(1, 26);
+    buffer.writeUInt16LE(24, 28);
+    buffer.writeUInt32LE(pixelDataSize, 34);
+    // 填充灰色像素 (R=240, G=240, B=240)
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const offset = 54 + y * rowSize + x * 3;
+        buffer[offset] = 240;     // B
+        buffer[offset + 1] = 240; // G
+        buffer[offset + 2] = 240; // R
+      }
+    }
+    const jpegBuffer = buffer;
 
     // 上传到微信素材库
     const FormData = require('form-data');
