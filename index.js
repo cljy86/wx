@@ -9,12 +9,53 @@ app.use(express.json({ limit: '10mb' }));
 // 存储默认thumb_media_id
 let defaultThumbMediaId = process.env.DEFAULT_THUMB || '';
 
+// 获取 access_token
+async function getToken() {
+  const tokenRes = await axios.get('http://api.weixin.qq.com/cgi-bin/token', {
+    params: {
+      grant_type: 'client_credential',
+      appid: process.env.WX_APPID,
+      secret: process.env.WX_SECRET
+    }
+  });
+  if (!tokenRes.data.access_token) {
+    throw new Error('获取token失败: ' + JSON.stringify(tokenRes.data));
+  }
+  return tokenRes.data.access_token;
+}
+
+// 把一篇输入整理成 draft/add 需要的 article 结构
+function buildArticle(a) {
+  return {
+    title: a.title,
+    author: a.author || '李折腾',
+    content: a.content,
+    digest: a.digest || '',
+    thumb_media_id: a.thumb_media_id || defaultThumbMediaId,
+    content_source_url: '',
+    need_open_comment: 0,
+    only_fans_can_comment: 0
+  };
+}
+
+// 从请求体提取 articles 数组（兼容单篇旧格式）
+function extractArticles(body) {
+  if (Array.isArray(body.articles) && body.articles.length > 0) {
+    return body.articles.map(buildArticle);
+  }
+  // 旧格式：单篇
+  const { title, content, digest, author, thumb_media_id } = body;
+  if (!title || !content) return null;
+  return [buildArticle({ title, content, digest, author, thumb_media_id })];
+}
+
 // 健康检查
 app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'wechat-draft-proxy',
-    has_thumb: !!defaultThumbMediaId
+    has_thumb: !!defaultThumbMediaId,
+    support_multi: true
   });
 });
 
@@ -58,20 +99,9 @@ app.get('/api/init-thumb', async (req, res) => {
       contentType: 'image/jpeg'
     });
 
-    const tokenRes = await axios.get('http://api.weixin.qq.com/cgi-bin/token', {
-      params: {
-        grant_type: 'client_credential',
-        appid: process.env.WX_APPID,
-        secret: process.env.WX_SECRET
-      }
-    });
-
-    if (!tokenRes.data.access_token) {
-      return res.status(500).json({ error: '获取token失败', detail: tokenRes.data });
-    }
-
+    const token = await getToken();
     const uploadRes = await axios.post(
-      `http://api.weixin.qq.com/cgi-bin/material/add_material?access_token=${tokenRes.data.access_token}&type=image`,
+      `http://api.weixin.qq.com/cgi-bin/material/add_material?access_token=${token}&type=image`,
       form,
       { headers: form.getHeaders() }
     );
@@ -91,56 +121,85 @@ app.get('/api/init-thumb', async (req, res) => {
   }
 });
 
-// 创建草稿接口
+// 创建草稿（支持多篇：头条+次条一次提交，生成一条多图文草稿记录）
 app.post('/api/draft', async (req, res) => {
   try {
-    const { title, content, digest, author, thumb_media_id } = req.body;
-
-    if (!title || !content) {
-      return res.status(400).json({ error: '缺少 title 或 content' });
+    const articles = extractArticles(req.body);
+    if (!articles || articles.length === 0) {
+      return res.status(400).json({
+        error: '缺少文章。请传 articles 数组（多篇）或 title/content（单篇）'
+      });
     }
-
-    const thumbId = thumb_media_id || defaultThumbMediaId;
-    if (!thumbId) {
+    if (articles.length > 8) {
+      return res.status(400).json({ error: '一次最多 8 篇文章' });
+    }
+    for (const a of articles) {
+      if (!a.title || !a.content) {
+        return res.status(400).json({ error: '每篇文章都需要 title 和 content' });
+      }
+    }
+    if (!defaultThumbMediaId && articles.some(a => !a.thumb_media_id)) {
       return res.status(400).json({
         error: '没有封面图。请先访问 /api/init-thumb 上传默认封面'
       });
     }
 
-    const tokenRes = await axios.get('http://api.weixin.qq.com/cgi-bin/token', {
-      params: {
-        grant_type: 'client_credential',
-        appid: process.env.WX_APPID,
-        secret: process.env.WX_SECRET
-      }
-    });
-
-    if (!tokenRes.data.access_token) {
-      return res.status(500).json({ error: '获取token失败' });
-    }
-
+    const token = await getToken();
     const response = await axios.post(
-      `http://api.weixin.qq.com/cgi-bin/draft/add?access_token=${tokenRes.data.access_token}`,
-      {
-        articles: [{
-          title,
-          author: author || '李折腾',
-          content,
-          digest: digest || '',
-          thumb_media_id: thumbId,
-          content_source_url: '',
-          need_open_comment: 0,
-          only_fans_can_comment: 0
-        }]
-      },
+      `http://api.weixin.qq.com/cgi-bin/draft/add?access_token=${token}`,
+      { articles },
       { headers: { 'Content-Type': 'application/json' } }
     );
 
     if (response.data.media_id) {
-      res.json({ success: true, media_id: response.data.media_id });
+      res.json({
+        success: true,
+        media_id: response.data.media_id,
+        article_count: articles.length
+      });
     } else {
       res.status(500).json({ success: false, error: response.data });
     }
+  } catch (err) {
+    res.status(500).json({ error: err.message, detail: err.response?.data });
+  }
+});
+
+// 列出最近草稿（验证/管理用，最多20条）
+app.get('/api/drafts', async (req, res) => {
+  try {
+    const token = await getToken();
+    const response = await axios.post(
+      `http://api.weixin.qq.com/cgi-bin/draft/batchget?access_token=${token}`,
+      { offset: 0, count: 20, no_content: 1 },
+      { headers: { 'Content-Type': 'application/json' } }
+    );
+    const items = (response.data.item || []).map(it => ({
+      media_id: it.media_id,
+      article_count: (it.content && it.content.news_item) ? it.content.news_item.length : 0,
+      titles: (it.content && it.content.news_item) ? it.content.news_item.map(n => n.title) : [],
+      update_time: it.update_time
+    }));
+    res.json({ success: true, total_count: response.data.total_count, items });
+  } catch (err) {
+    res.status(500).json({ error: err.message, detail: err.response?.data });
+  }
+});
+
+// 删除草稿（清理测试草稿用）
+app.post('/api/draft-delete', async (req, res) => {
+  try {
+    const { media_id } = req.body;
+    if (!media_id) {
+      return res.status(400).json({ error: '缺少 media_id' });
+    }
+    const token = await getToken();
+    const response = await axios.post(
+      `http://api.weixin.qq.com/cgi-bin/draft/delete?access_token=${token}`,
+      { media_id },
+      { headers: { 'Content-Type': 'application/json' } }
+    );
+    res.json({ success: response.data.errcode === 0, detail: response.data });
   } catch (err) {
     res.status(500).json({ error: err.message, detail: err.response?.data });
   }
